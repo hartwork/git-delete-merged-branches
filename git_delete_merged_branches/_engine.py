@@ -5,9 +5,8 @@ import os
 import re
 from functools import partial, reduce
 from operator import and_
-from subprocess import CalledProcessError
 
-from ._git import CheckoutFailed, MergeBaseFailed, PullFailed
+from ._git import CheckoutFailed, DeleteFailed, MergeBaseFailed, PullFailed
 from ._metadata import APP
 
 
@@ -373,18 +372,21 @@ class DeleteMergedBranches:
         if not self._confirmation.confirmed(description):
             return
 
-        # NOTE: With regard to reporting, the idea is to
-        #       - report all deleted local branches at once when deletion was successful, and to
-        #       - not silence partial success
-        #         when the first delete call was successful and the second call was not.
-        self._git.delete_local_branches(truly_merged)
-        try:
-            self._git.delete_local_branches(defacto_merged, force=True)
-        except CalledProcessError:
-            self._report_branches_as_deleted(truly_merged)
-            raise
-        else:
-            self._report_branches_as_deleted(truly_merged | defacto_merged)
+        # NOTE: Git refuses to delete a branch that is being rebased or bisected in some worktree
+        #       but still deletes the others, so we need to check what is left after a failure.
+        failed_branches = set()
+        for branch_names, force in ((truly_merged, False), (defacto_merged, True)):
+            try:
+                self._git.delete_local_branches(branch_names, force=force)
+            except DeleteFailed:
+                failed_branches |= branch_names & set(self._git.find_local_branches())
+
+        if failed_branches:
+            self._messenger.tell_error(
+                f"Failed to delete {len(failed_branches)} local branch(es):\n"
+                + "\n".join(f"  - {name}" for name in sorted(failed_branches))
+            )
+        self._report_branches_as_deleted(local_branches_to_delete - failed_branches)
 
     def _delete_remote_merged_branches_for(
         self, required_target_branches, excluded_branches, remote_name, all_branch_refs: set[str]
@@ -494,25 +496,23 @@ class DeleteMergedBranches:
 
         other_worktree_branches = set(self._git.find_working_tree_branches()) - {initial_branch}
         skipped_branches = sorted(set(sorted_branches) & other_worktree_branches)
+        sorted_branches = [name for name in sorted_branches if name not in other_worktree_branches]
+
+        if sorted_branches:
+            description = (
+                f'Do you want to run "git pull --ff-only"'
+                f" for {len(sorted_branches)} branch(es):\n"
+                + "\n".join(f"  - {name}" for name in sorted_branches)
+                + "\n\nPull?"
+            )
+            if not self._confirmation.confirmed(description):
+                return
+
         if skipped_branches:
             self._messenger.tell_info(
                 "Skipped refreshing branches checked out in other worktrees:\n"
                 + "\n".join(f"  - {name}" for name in skipped_branches)
             )
-            sorted_branches = [
-                name for name in sorted_branches if name not in other_worktree_branches
-            ]
-            if not sorted_branches:
-                return
-
-        description = (
-            f'Do you want to run "git pull --ff-only"'
-            f" for {len(sorted_branches)} branch(es):\n"
-            + "\n".join(f"  - {name}" for name in sorted_branches)
-            + "\n\nPull?"
-        )
-        if not self._confirmation.confirmed(description):
-            return
 
         current_branch = initial_branch
         try:

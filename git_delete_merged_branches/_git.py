@@ -17,6 +17,10 @@ class CheckoutFailed(GitException):
     pass
 
 
+class DeleteFailed(GitException):
+    pass
+
+
 class PullFailed(GitException):
     pass
 
@@ -211,7 +215,12 @@ class Git:
             argv.append("--force")
         argv += sorted(branch_names)
 
-        self._subprocess_check_call(argv, is_write=True)
+        try:
+            self._subprocess_check_call(argv, is_write=True)
+        except subprocess.CalledProcessError as e:
+            if e.returncode == 1:
+                raise DeleteFailed
+            raise
 
     def delete_remote_branches(self, branch_names, remote_name):
         if not branch_names:
